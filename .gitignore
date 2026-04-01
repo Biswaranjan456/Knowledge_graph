@@ -1,0 +1,71 @@
+# --- Python compiled files ---
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.pdb
+
+# --- Virtual environments ---
+.env
+.venv/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# --- VS Code settings ---
+.vscode/
+.history/
+*.code-workspace
+
+# --- OS / Editor junk ---
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Logs and caches ---
+*.log
+*.tmp
+*.cache
+.cache/
+logs/
+
+# --- Output / data files ---
+*.zip
+*.tar
+*.rar
+*.gz
+*.csv
+*.xlsx
+*.xls
+*.json
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.svg
+*.txt
+
+# --- Project-specific ignores ---
+graph.output.html
+graph.output.txt
+graph.output.csv
+
+# --- Notebooks / checkpoints ---
+.ipynb_checkpoints/
+
+# --- PyInstaller / build directories ---
+build/
+dist/
+*.spec
+
+# --- Local test/output files ---
+test_*.py
+temp_*.py
+test_*.json
+temp_*.pdf
+*.db
+
+# --- Node / front-end (if any) ---
+node_modules/
