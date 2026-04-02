@@ -382,6 +382,57 @@ def split_paragraphs(text):
     return paragraphs
 
 
+def normalize_readable_text(raw_text):
+    lines = [line.rstrip() for line in raw_text.splitlines()]
+    merged = []
+    current = ""
+
+    def flush_current():
+        nonlocal current
+        if current.strip():
+            merged.append(re.sub(r"\s+", " ", current).strip())
+        current = ""
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            flush_current()
+            continue
+
+        clean_line = line.replace("\u2009", " ")
+        clean_line = re.sub(r"\s+", " ", clean_line).strip()
+
+        if not current:
+            current = clean_line
+            continue
+
+        prev = current.rstrip()
+        line_is_heading = maybe_heading(clean_line) and len(clean_line.split()) <= 8
+        prev_is_heading = maybe_heading(prev) and len(prev.split()) <= 8
+        prev_ends_hard = prev.endswith((".", "!", "?", ":", ";"))
+        next_starts_lower = clean_line[:1].islower()
+        next_is_continuation = next_starts_lower or clean_line[:1] in {",", ".", ")", "]"}
+        prev_hyphen = prev.endswith("-")
+
+        if line_is_heading or prev_is_heading:
+            flush_current()
+            current = clean_line
+            continue
+
+        if prev_hyphen:
+            current = prev[:-1] + clean_line
+            continue
+
+        if not prev_ends_hard or next_is_continuation:
+            current = prev + " " + clean_line
+        else:
+            flush_current()
+            current = clean_line
+
+    flush_current()
+    return "\n".join(merged)
+
+
 def maybe_heading(line):
     line = clean_title(line)
     if not is_valid_heading(line):
@@ -1167,7 +1218,7 @@ def synthesize_topics_from_paragraphs(chapter_text, chapter_num):
 
 
 
-def ensure_subtopics_for_topics(topics, chapter_text, chapter_num):
+def ensure_subtopics_for_topics(topics, chapter_text, chapter_num, chapter_title=None):
     enriched = []
     paragraphs = split_paragraphs(chapter_text)
 
@@ -1176,7 +1227,7 @@ def ensure_subtopics_for_topics(topics, chapter_text, chapter_num):
         lowered = normalize_title_key(cleaned)
         if not cleaned:
             return False
-        if should_skip_hierarchy_title(cleaned, parent_title=parent_title):
+        if should_skip_hierarchy_title(cleaned, parent_title=parent_title, chapter_title=chapter_title):
             return False
         if len(cleaned.split()) < 2 or len(cleaned.split()) > 7:
             return False
@@ -1198,6 +1249,93 @@ def ensure_subtopics_for_topics(topics, chapter_text, chapter_num):
             return False
         return True
 
+    def looks_like_named_entity_phrase(label):
+        words = [word for word in sanitize_topic_title(label).split() if word]
+        if not (2 <= len(words) <= 4):
+            return False
+        if not all(word[:1].isupper() for word in words if word[:1].isalpha()):
+            return False
+        lowered = [word.lower() for word in words]
+        generic_verbs = {"is", "are", "was", "were", "using", "use", "helps", "help", "called", "making", "make"}
+        return not any(word in generic_verbs for word in lowered)
+
+    def extract_explicit_subtopics(section_text, parent_topic):
+        found = []
+        seen = set()
+        parent_number = parent_topic.get("number")
+        lines = [line.strip() for line in section_text.splitlines() if line.strip()]
+
+        patterns = []
+        if parent_number:
+            patterns.append(rf"^({re.escape(parent_number)}\.\d+)\s+(.+)$")
+            patterns.append(rf"^({re.escape(parent_number)}\.\d+\.\d+)\s+(.+)$")
+        patterns.extend(
+            [
+                r"^\d+\.\d+\.\d+\s+(.+)$",
+                r"^([A-Z][A-Za-z][A-Za-z\-\(\)]{1,20}(?:\s+[A-Z][A-Za-z\-\(\)]{1,20}){1,3})\s*:$",
+                r"^([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})$",
+                r"^([A-Z][a-z]+(?:\s+[a-z][A-Za-z\-]+){1,3})$",
+            ]
+        )
+
+        merged_lines = []
+        idx = 0
+        while idx < len(lines):
+            current = lines[idx]
+            if idx + 1 < len(lines):
+                next_line = lines[idx + 1]
+                if current.isupper() and next_line.isupper():
+                    merged_lines.append(f"{current} {next_line}")
+                    idx += 2
+                    continue
+            merged_lines.append(current)
+            idx += 1
+
+        for line in merged_lines[:80]:
+            candidate_number = None
+            candidate_title = None
+
+            for pattern in patterns:
+                match = re.match(pattern, line)
+                if not match:
+                    continue
+                if match.lastindex and match.lastindex >= 2:
+                    candidate_number = match.group(1)
+                    candidate_title = match.group(2)
+                else:
+                    candidate_title = match.group(1)
+                break
+
+            if not candidate_title:
+                continue
+
+            candidate_title = sanitize_topic_title(candidate_title)
+            key = normalize_title_key(candidate_title)
+            if key in seen:
+                continue
+            if parent_topic.get("title") and titles_too_similar(candidate_title, parent_topic.get("title")):
+                continue
+            if chapter_title and titles_too_similar(candidate_title, chapter_title):
+                continue
+            if not looks_like_named_entity_phrase(candidate_title) and heading_score(candidate_title) < 5:
+                continue
+            if not valid_generated_subtopic(candidate_title, parent_topic.get("title", "")):
+                continue
+
+            found.append(
+                {
+                    "number": candidate_number,
+                    "title": f"{candidate_number} {candidate_title}".strip() if candidate_number else candidate_title,
+                    "keywords": [],
+                }
+            )
+            seen.add(key)
+
+            if len(found) >= 4:
+                break
+
+        return found
+
     for index, topic in enumerate(topics, start=1):
         topic_copy = {
             "number": topic.get("number"),
@@ -1207,7 +1345,14 @@ def ensure_subtopics_for_topics(topics, chapter_text, chapter_num):
         }
 
         if not topic_copy["subtopics"]:
-            base_text = get_section_text(chapter_text, topic_copy["title"])
+            next_topic_title = topics[index].get("title") if index < len(topics) else None
+            base_text = get_section_text(chapter_text, topic_copy["title"], next_topic_title)
+            explicit_subtopics = extract_explicit_subtopics(base_text, topic_copy)
+            if explicit_subtopics:
+                topic_copy["subtopics"].extend(explicit_subtopics)
+                enriched.append(topic_copy)
+                continue
+
             topic_paragraphs = split_paragraphs(base_text) or paragraphs[index - 1:index + 1]
             generated = 0
             for sub_index, paragraph in enumerate(topic_paragraphs[:4], start=1):
@@ -1230,6 +1375,8 @@ def ensure_subtopics_for_topics(topics, chapter_text, chapter_num):
                     alt_keywords = extract_keywords(paragraph, limit=6, exclude_terms=[topic_copy["title"], sub_label])
                     sub_label = build_label_from_keywords(alt_keywords, f"Subsection {index}.{sub_index}")
                 if not valid_generated_subtopic(sub_label, topic_copy["title"]):
+                    continue
+                if not looks_like_named_entity_phrase(sub_label):
                     continue
 
                 topic_copy["subtopics"].append(
@@ -1265,15 +1412,95 @@ def get_section_text(chapter_text, title, next_title=None):
 
 
 def extract_keywords(text, limit=6, exclude_terms=None):
-    words = re.findall(r"[A-Za-z][A-Za-z\-]{3,}", text.lower())
+    generic_keywords = {
+        "figure", "activity", "chapter", "chapters", "grade", "textbook", "curiosity",
+        "ganita", "prakash", "example", "examples", "exercise", "exercises",
+        "question", "questions", "answer", "answers", "table", "tables",
+        "student", "students", "teacher", "teachers", "school", "page",
+        "pages", "lesson", "lessons", "unit", "units", "topic", "topics",
+        "section", "sections", "part", "parts", "thing", "things", "way",
+        "ways", "let", "lets", "look", "using", "used", "use", "make",
+        "makes", "made", "find", "found", "show", "shown", "take", "taken",
+        "given", "different", "following", "below", "above", "also", "much",
+        "many", "some", "same", "another", "through", "would", "could",
+        "should", "around", "here", "there", "this", "these", "those",
+        "their", "them", "into", "your", "from", "about", "very", "more",
+        "his", "her", "hers", "him", "our", "ours", "my", "mine", "its",
+        "than", "then", "when", "where", "while", "because", "every",
+        "each", "both", "either", "neither", "other", "another",
+        "after", "before", "during", "between", "across", "throughout",
+        "under", "over", "towards", "toward",
+    }
+    low_value_keywords = {
+        "fig", "try", "out", "not", "all", "new", "see", "write", "identify",
+        "means", "called", "consider", "considered", "instead", "lead", "led",
+        "followed", "follow", "caused", "cause", "incidents", "incident",
+        "facts", "fact", "numbers", "number", "large", "small", "equal",
+        "greater", "less", "next", "term", "sum", "pair", "pairs",
+        "line", "lines", "point", "points", "meet", "likely", "extended",
+        "formed", "form", "draw", "measure", "compare", "means",
+    }
+    measurement_words = {
+        "cm", "mm", "km", "kg", "mg", "ml", "metre", "metres", "meter", "meters",
+        "centimetre", "centimetres", "millimetre", "millimetres",
+        "hour", "hours", "minute", "minutes", "second", "seconds",
+        "year", "years", "day", "days",
+    }
+    number_words = {
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "hundred", "thousand", "million", "billion", "lakh", "crore",
+        "first", "second", "third", "fourth", "fifth",
+    }
+
+    def normalize_keyword(word):
+        return clean_title(word).lower().strip("- ")
+
     excluded = set()
     for term in exclude_terms or []:
         excluded.update(
-            word for word in re.findall(r"[A-Za-z][A-Za-z\-]{2,}", str(term).lower())
+            normalize_keyword(word)
+            for word in re.findall(r"[A-Za-z][A-Za-z\-]{2,}", str(term).lower())
             if word not in STOPWORDS
         )
-    counts = Counter(word for word in words if word not in STOPWORDS and word not in excluded)
-    return [word for word, _ in counts.most_common(limit)]
+
+    words = [normalize_keyword(word) for word in re.findall(r"[A-Za-z][A-Za-z\-]{2,}", text)]
+    counts = Counter()
+    title_words = set()
+    for term in exclude_terms or []:
+        title_words.update(
+            normalize_keyword(word)
+            for word in re.findall(r"[A-Za-z][A-Za-z\-]{2,}", str(term))
+        )
+
+    for word in words:
+        if not word:
+            continue
+        if word in STOPWORDS or word in excluded or word in generic_keywords or word in measurement_words or word in number_words:
+            continue
+        if len(word) < 3:
+            continue
+        if re.search(r"\d", word):
+            continue
+        if word.endswith(("ing", "edly", "tions")) and len(word) > 10:
+            continue
+        if word in {"said", "asked", "told", "looked", "look", "comes", "come", "gets", "get", "buy", "bought", "take", "takes"}:
+            continue
+        if word in low_value_keywords:
+            counts[word] += 0.25
+            continue
+        counts[word] += 1.0
+        if word in title_words:
+            counts[word] += 0.25
+
+    ranked = []
+    for word, score in counts.most_common():
+        if any(word in existing or existing in word for existing in ranked):
+            continue
+        ranked.append(word)
+        if len(ranked) == limit:
+            break
+
+    return ranked
 
 
 def extract_math_concepts(text):
@@ -1340,6 +1567,7 @@ def extract_math_concepts(text):
     }
 
 def split_sentences(text):
+    text = normalize_readable_text(text)
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return []
@@ -1494,7 +1722,7 @@ def extract_entities_relations(pdf_path, subject_name="Subject"):
         print(f"   Topics found: {len(topics)}")
 
 
-        topics = ensure_subtopics_for_topics(topics, ch_text, ch_num)
+        topics = ensure_subtopics_for_topics(topics, ch_text, ch_num, ch_title)
         chapter_record = {
             "chapter": ch_title,
             "topics": []
